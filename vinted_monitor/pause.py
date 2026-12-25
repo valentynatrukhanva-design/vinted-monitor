@@ -3,8 +3,8 @@
 Shared by the monitor of both groups and the brand statistics: they all go out from one
 computer. 30 minutes, then 1 hour, then 2 hours; the first answered search clears it.
 
-A "are you human?" check (Cloudflare challenge) is different: Vinted does not want the program right now.
-All sites are left alone for a day, and a restart does not shorten that (kept in a small file).
+A "are you human?" check: that site alone rests for a day when there is somewhere else to go
+out from, and every site rests for a day when there is not. A restart does not shorten that.
 """
 from __future__ import annotations
 
@@ -19,21 +19,44 @@ CHALLENGE = 24 * 3600
 log = logging.getLogger("vinted_monitor")
 _lock = threading.Lock()
 _sites: dict[str, tuple[float, int]] = {}      # domain -> (paused until, refusals in a row)
+_blocked: dict[str, float] = {}                # domain -> human check on this site only
 _all_until = 0.0                               # every site is left alone until then
 _file: Path | None = None
 clock = time.time
 
 
+def _save() -> None:
+    if not _file:
+        return
+    try:
+        _file.write_text(json.dumps({"until": _all_until, "blocked": _blocked}), encoding="utf-8")
+    except OSError:
+        log.warning("could not save the pause", exc_info=True)
+
+
 def remember_in(path: Path) -> None:
-    """Keep the day-long pause in this file, and continue one that began before a restart."""
+    """Keep the day-long pauses in this file, and continue ones that began before a restart."""
     global _file, _all_until
     with _lock:
         _file = Path(path)
         try:
-            until = float(json.loads(_file.read_text(encoding="utf-8"))["until"])
-        except (OSError, ValueError, KeyError, TypeError):
+            data = json.loads(_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError, AttributeError):
             return
-        _all_until = min(until, clock() + CHALLENGE)     # a wrong computer clock must not pause it for years
+        now = clock()
+        try:
+            _all_until = min(float(data.get("until", 0.0)), now + CHALLENGE)
+        except (TypeError, ValueError):
+            _all_until = 0.0
+        blocked = data.get("blocked") or {}
+        if isinstance(blocked, dict):
+            for domain, until in blocked.items():
+                try:
+                    value = min(float(until), now + CHALLENGE)   # a wrong clock must not pause it for years
+                except (TypeError, ValueError):
+                    continue
+                if value > now:
+                    _blocked[str(domain)] = value
 
 
 def challenged() -> None:
@@ -43,11 +66,15 @@ def challenged() -> None:
         if _all_until > clock():
             return
         _all_until = clock() + CHALLENGE
-        if _file:
-            try:
-                _file.write_text(json.dumps({"until": _all_until}), encoding="utf-8")
-            except OSError:
-                log.warning("could not save the pause", exc_info=True)
+        _save()
+
+
+def blocked(domain: str) -> float:
+    """A human check on this site only: leave it alone for a day, the others keep working."""
+    with _lock:
+        _blocked[domain] = max(_blocked.get(domain, 0.0), clock() + CHALLENGE)
+        _save()
+        return _blocked[domain]
 
 
 def refused(domain: str) -> float:
@@ -63,12 +90,15 @@ def refused(domain: str) -> float:
 def answered(domain: str) -> None:
     with _lock:
         _sites.pop(domain, None)
+        if _blocked.pop(domain, 0.0):
+            _save()
 
 
 def left(domain: str) -> float:
     """Seconds until the site may be asked again (0: now)."""
     with _lock:
-        return max(0.0, max(_all_until, _sites.get(domain, (0.0, 0))[0]) - clock())
+        own = max(_sites.get(domain, (0.0, 0))[0], _blocked.get(domain, 0.0))
+        return max(0.0, max(_all_until, own) - clock())
 
 
 def until_any(domains) -> float:
@@ -81,11 +111,16 @@ def reset() -> None:
     with _lock:
         _all_until, _file = 0.0, None
         _sites.clear()
+        _blocked.clear()
 
 
 def words(domain: str) -> str:
-    until = time.localtime(clock() + left(domain) + 59)
-    if _all_until > clock():
+    now = clock()
+    until = time.localtime(now + left(domain) + 59)
+    if _all_until > now:
         return ("Vinted включил проверку «вы человек?», программа ничего не запрашивает до "
+                + time.strftime("%d.%m %H:%M", until))
+    if _blocked.get(domain, 0.0) > now:
+        return ("Vinted просит проверку «вы человек?» на этом сайте, программа ждёт до "
                 + time.strftime("%d.%m %H:%M", until))
     return f"Vinted ограничил запросы, программа ждёт до {time.strftime('%H:%M', until)}"

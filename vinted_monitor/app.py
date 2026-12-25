@@ -56,8 +56,10 @@ class Deps:
 REPORT_WORDS = {"found": "найдено", "posted": "отправлено", "sent": "уже были", "old": "старше периода",
                 "brand": "другой бренд", "category": "не та категория", "price": "не та цена",
                 "kids": "детские", "duplicate": "дубли", "photos": "фото не скачались",
-                "ai": "Gemini не ответил, повторю", "error": "ошибка", "site_down": "сайт не ответил"}
+                "ai": "Gemini не ответил, повторю", "error": "ошибка", "site_down": "сайт не ответил",
+                "challenge": "просят проверку"}
 NO_CARDS_REPORT_AFTER = 6 * 3600      # «⚙️ System» report when a running group posted nothing this long
+SITE_GAP = (3.0, 7.0)                 # seconds between sites: an even step is a bot's signature
 
 
 def report_line(report: dict) -> str:
@@ -168,7 +170,7 @@ def _paged(cfg: Config, deps: Deps, now: float, call) -> list[Listing]:
         if page > 1:
             if deps.should_stop():
                 break
-            deps.sleep(deps.rng.uniform(0.8, 1.6))
+            deps.sleep(deps.rng.uniform(1.2, 2.6))    # a page turn costs a request: keep it slow
         batch = call(page)
         if not batch:
             break
@@ -193,7 +195,7 @@ def _search(cfg: Config, deps: Deps, domain: str, client, catalog_ids: list[int]
     for brand in unresolved:
         if deps.should_stop():
             break
-        deps.sleep(deps.rng.uniform(0.8, 1.6))  # gentle with Vinted: many sites × brands
+        deps.sleep(deps.rng.uniform(1.2, 2.6))  # gentle with Vinted: many sites × brands
         found += _paged(cfg, deps, now,
                         lambda page, b=brand: client.search([], catalog_ids, page=page, search_text=b, **price))
     return found
@@ -381,7 +383,7 @@ def run_once(cfg: Config, deps: Deps, now: float) -> int:
             log.warning("search on %s failed: %s", domain, exc)
             if deps.should_stop():
                 break          # «Стоп» interrupted the request: not a Vinted problem
-            count(domain, "site_down")
+            count(domain, "challenge" if getattr(exc, "challenge", False) else "site_down")
             deps.site_failures[domain] = deps.site_failures.get(domain, 0) + 1
             deps.site_reasons[domain] = getattr(exc, "reason", "") or "нет ответа"
             continue
@@ -423,7 +425,11 @@ def run_once(cfg: Config, deps: Deps, now: float) -> int:
             checked += 1
             try:
                 ok = _process(cfg, deps, client, l, now, include_words)
-            except Exception:
+            except Exception as exc:
+                if getattr(exc, "challenge", False):
+                    log.warning("human check in the middle of %s: the rest of this site waits", domain)
+                    count(domain, "challenge")
+                    break
                 log.exception("listing %s failed", l.url)
                 ok, deps.last_reject = False, "error"
             posted += ok
@@ -441,6 +447,8 @@ def run_once(cfg: Config, deps: Deps, now: float) -> int:
             _warn_once(deps, f"category-filter:{domain}:{day}",
                        f"{domain}: найдено {checked} объявлений, но все отсеяны фильтром категорий. "
                        "Если на этом сайте должны быть подходящие вещи — пришлите скриншот разработчику.")
+        if n + 1 < len(cfg.domains) and not deps.should_stop():
+            deps.sleep(deps.rng.uniform(*SITE_GAP))       # a pause between sites, not a metronome
     live(len(cfg.domains), None)
     _warn_silent_sites(cfg, deps, now)
     _report_if_quiet(cfg, deps, posted, now)
@@ -495,18 +503,21 @@ def _hint(r: dict) -> str:
         "price": "Большинство отсеяно ценой — проверьте «Цена от/до».",
         "ai": "Gemini не отвечает — карточки ждут повтора.",
         "site_down": "Сайты Vinted не отвечали — проверьте интернет.",
+        "challenge": "Vinted просит подтвердить, что вы человек — откройте окно проверки, когда оно появится.",
     }.get(top, "")
 
 
 def main() -> None:
     import requests
 
+    from . import http, solver
+    from .proxy_pool import ProxyPool, read_file
+    from .single_instance import acquire
     from .store import Store
     from .telegram import Telegram
     from .translate import DeepL
     from .vinted_client import VintedClient
 
-    from .single_instance import acquire
     lock = acquire()  # noqa: F841 - held until the process exits
     if lock is None:
         sys.exit("Vinted Monitor уже запущен — вторая копия отправляла бы дубли.")
@@ -524,11 +535,13 @@ def main() -> None:
     if not token or not chat:
         sys.exit("В файле .env нет TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID (см. .env.example)")
     store = Store(root / "state.db")
+    pool = ProxyPool(read_file(root / "proxies.txt"), path=root / "proxies.json")
     session = requests.Session()
     from .currency import Rates
     deps = Deps(
         rates=Rates(requests.Session()),
-        vinted={d: VintedClient(d, requests.Session()) for d in cfg.domains},
+        vinted={d: VintedClient(d, http.make_session(), pool=pool, solver=solver.solve, jar=root / "cookies")
+                for d in cfg.domains},
         telegram=Telegram(token, chat, store, requests.Session()),
         store=store,
         deepl=DeepL(env["DEEPL_API_KEY"], store, requests.Session()) if env.get("DEEPL_API_KEY") else None,
