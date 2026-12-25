@@ -1,0 +1,28 @@
+{
+  "items": [
+    {
+      "id": 5012345678,
+      "title": "Vineyard Vines felpa zip rosa donna",
+      "price": {"amount": "29.5", "currency_code": "EUR"},
+      "brand_title": "Vineyard Vines",
+      "size_title": "S",
+      "status": "Ottime",
+      "url": "https://www.vinted.it/items/5012345678-vineyard-vines-felpa-zip-rosa",
+      "photo": {
+        "url": "https://images1.vinted.net/t/a/f800/1.webp",
+        "full_size_url": "https://images1.vinted.net/t/a/f1/1.webp",
+        "high_resolution": {"timestamp": 1795686000}
+      }
+    },
+    {
+      "id": 5012345679,
+      "title": "Sneakers Nike",
+      "price": "40.00",
+      "currency": "EUR",
+      "brand_title": "Nike",
+      "size_title": "42",
+      "url": "/items/5012345679-sneakers-nike",
+      "photo": null
+    }
+  ]
+}

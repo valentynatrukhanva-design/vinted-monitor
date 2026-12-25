@@ -1,0 +1,18 @@
+{
+  "item": {
+    "id": 5012345678,
+    "title": "Vineyard Vines felpa zip rosa donna",
+    "description": "Felpa in pile con mezza zip, colore rosa. Taglia S. Vineyard Vines originale.",
+    "status": "Ottime",
+    "status_id": 2,
+    "color1": "Rosa",
+    "catalog_branch_title": "Felpe con cappuccio e maglioni",
+    "created_at_ts": "2026-11-26T10:00:00+01:00",
+    "price": {"amount": "29.5", "currency_code": "EUR"},
+    "photos": [
+      {"url": "https://images1.vinted.net/t/a/f800/1.webp", "full_size_url": "https://images1.vinted.net/t/a/f1/1.webp"},
+      {"url": "https://images1.vinted.net/t/b/f800/2.webp", "full_size_url": "https://images1.vinted.net/t/b/f1/2.webp"},
+      {"url": "https://images1.vinted.net/t/c/f800/3.webp"}
+    ]
+  }
+}

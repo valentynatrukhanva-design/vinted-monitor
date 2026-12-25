@@ -1,0 +1,20 @@
+{
+  "items": [
+    {
+      "id": 7012345678,
+      "title": "Felpa zip rosa",
+      "url": "/items/7012345678-felpa-zip-rosa",
+      "price": {"amount": "29.5", "currency_code": "EUR"},
+      "photo": {"url": "https://images1.vinted.net/t/a/f800/1.webp"},
+      "item_box": {"first_line": "Vineyard Vines", "second_line": "S · Ottime"}
+    },
+    {
+      "id": 7012345679,
+      "title": "Nike",
+      "url": "/items/7012345679-nike",
+      "price": {"amount": "40", "currency_code": "EUR"},
+      "photo": {"url": "https://images1.vinted.net/t/b/f800/1.webp"},
+      "item_box": {"first_line": "Nike", "second_line": "42"}
+    }
+  ]
+}

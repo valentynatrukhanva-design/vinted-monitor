@@ -1,0 +1,13 @@
+.env
+config.yaml
+state.db
+output/
+.venv/
+__pycache__/
+*.egg-info/
+build/
+dist/
+*.spec
+*.log
+*.db
+settings.json
