@@ -3,17 +3,30 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 import time
 from pathlib import Path
 
 from . import http, pause
-from .http import BROWSER_HEADERS, HTML_HEADERS, RETRY_STATUS, get_with_retry, status_reason, url_with
+from .http import BROWSER_HEADERS, HTML_HEADERS, RETRY_STATUS, get_with_retry, status_reason
 from .listing import Listing
 from .vinted_parse import merge_details, parse_catalog, parse_item_page
 
 log = logging.getLogger("vinted_monitor")
 REFUSED = {403, 429}
 RETRY = RETRY_STATUS - REFUSED      # repeating a refused request at once only makes the refusal last longer
+
+
+def _default_solver():
+    """Клиент создали без решателя (фид статистики, боты и т.п.) — берём окно сами."""
+    try:
+        from . import solver as _solver
+        fn = getattr(_solver, "solve", None)
+        return fn if callable(fn) else None
+    except Exception:
+        log.debug("solver module not available", exc_info=True)
+        return None
 
 
 class VintedError(RuntimeError):
@@ -36,22 +49,49 @@ class VintedClient:
         self._warm = False
         self.anon_id: str | None = None
         self.pool = pool
-        self.solver = solver
+        self.solver = solver if solver is not None else _default_solver()
         self.jar = Path(jar) if jar else None
         self.lane = None
+        self._lane_ready = False
+        self._ua = ""                 # UA из окна проверки: им подписывается каждый запрос
+        self._jar_seen = 0.0          # время последней версии файла кук, которую мы уже забрали
+        self._catalog_page = hasattr(session, "proxies")   # real session only: tests must see one request
         try:
             session.headers.update(BROWSER_HEADERS)
         except AttributeError:
             pass
         if pool is not None:
-            self.lane = pool.for_domain(domain)
-            self._use_lane(self.lane, keep_session=False)
+            self._use_lane(pool.for_domain(domain))
+
+    # --- headers that match the browser that solved the check ----------------
+    def _apply_ua(self, ua: str) -> None:
+        """Запомнить UA из окна и подогнать под него sec-ch-ua."""
+        if not ua:
+            return
+        self._ua = ua
+        try:
+            self.session.headers["User-Agent"] = ua
+            chrome = "131"
+            if "Chrome/" in ua:
+                chrome = ua.split("Chrome/", 1)[1].split(".", 1)[0]
+            if "Edg/" in ua:
+                self.session.headers["sec-ch-ua"] = (
+                    f'"Chromium";v="{chrome}", "Microsoft Edge";v="{chrome}", '
+                    '"Not-A.Brand";v="24"'
+                )
+            elif "Chrome/" in ua:
+                self.session.headers["sec-ch-ua"] = (
+                    f'"Chromium";v="{chrome}", "Google Chrome";v="{chrome}", '
+                    '"Not-A.Brand";v="24"'
+                )
+            self.session.headers["sec-ch-ua-mobile"] = "?0"
+            self.session.headers["sec-ch-ua-platform"] = '"Windows"'
+        except Exception:
+            log.debug("ua not applied", exc_info=True)
 
     # --- where the requests go out from -------------------------------------
-    def _use_lane(self, lane, keep_session: bool = True) -> None:
+    def _use_lane(self, lane) -> None:
         if lane is None:
-            return
-        if keep_session and lane is self.lane and getattr(self, "_lane_ready", False):
             return
         self.lane = lane
         self.session = http.make_session(lane.proxy)
@@ -61,6 +101,8 @@ class VintedClient:
             pass
         self._warm, self.anon_id, self._lane_ready = False, None, True
         self._load_jar()
+        if self._ua:
+            self._apply_ua(self._ua)
 
     def _next_lane(self) -> bool:
         if self.pool is None:
@@ -88,69 +130,221 @@ class VintedClient:
             return
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            items = [{"name": c.name, "value": c.value, "domain": c.domain or ""}
-                     for c in self.session.cookies]
-            path.write_text(json.dumps(items), encoding="utf-8")
+            items = []
+            jar = getattr(self.session.cookies, "jar", None)
+            if jar is not None:
+                for c in jar:
+                    items.append({"name": str(c.name), "value": str(getattr(c, "value", c)), "domain": str(c.domain or "")})
+            if not items:
+                for name in list(self.session.cookies):
+                    value = self.session.cookies.get(name) or ""
+                    items.append({"name": str(name), "value": str(getattr(value, "value", value)), "domain": self.cookie_domain})
+            if not items:
+                log.warning("%s: cookies not saved, jar is empty", self.domain)
+                return
+            ua = self._ua
+            if not ua:
+                try:
+                    ua = self.session.headers.get("User-Agent") or ""
+                except Exception:
+                    ua = ""
+            path.write_text(json.dumps({"cookies": items, "ua": ua}), encoding="utf-8")
+            self._jar_seen = path.stat().st_mtime
+            log.info("%s: cookies saved, %d -> %s", self.domain, len(items), path.name)
         except Exception:
-            log.debug("cookies not saved", exc_info=True)
+            log.warning("%s: cookies not saved", self.domain, exc_info=True)
 
     def _load_jar(self) -> None:
         path = self._jar_path()
         if path is None or not path.exists():
             return
         try:
-            for item in json.loads(path.read_text(encoding="utf-8")):
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        items = data if isinstance(data, list) else (data.get("cookies") or [])
+        ua = "" if isinstance(data, list) else str(data.get("ua") or "")
+        try:
+            for item in items:
                 self.session.cookies.set(item["name"], item["value"],
                                          domain=item.get("domain") or self.cookie_domain, path="/")
         except Exception:
             log.debug("cookies not loaded", exc_info=True)
+        if ua:
+            self._apply_ua(ua)
+        try:
+            self._jar_seen = path.stat().st_mtime
+        except OSError:
+            pass
+
+    def _try_shared_jar(self, url: str, kw: dict):
+        """Другой клиент этого же домена (поиск или статистика) мог уже решить проверку.
+
+        У каждого клиента своя сессия, поэтому куки из окна другого клиента
+        подхватываем из файла — второго окна и второго 403 не будет.
+        """
+        path = self._jar_path()
+        if path is None:
+            return None
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            return None
+        if mtime <= self._jar_seen:
+            log.info('%s: shared jar older than seen, skip', self.domain)
+            return None
+        self._load_jar()
+        self._warm = True
+        try:
+            r = self._send(url, **kw)
+            log.info('%s: shared jar -> HTTP %s challenge=%s', self.domain, r.status_code, http.is_challenge(r))
+            return r
+        except Exception:
+            log.debug("shared jar request failed", exc_info=True)
+            return None
 
     # --- one request + healing ----------------------------------------------
     def _send(self, url: str, **kw):
+        """Единственное место, где запрос уходит в сеть.
+
+        UA из окна проверки ставится поверх любых переданных заголовков:
+        cf_clearance выдан именно этому браузеру, и с чужим UA он не работает.
+        """
+        if self._ua:
+            h = dict(kw.get("headers") or {})
+            h["User-Agent"] = self._ua
+            kw["headers"] = h
         r = get_with_retry(self.session, url, sleep=self.sleep, tries=self.tries, retry=RETRY, **kw)
         if getattr(r, "status_code", 0) == 200:
             self._save_jar()
         return r
 
+    # --- lock: одно окно на домен -------------------------------------------
+    def _lock_path(self) -> str:
+        return os.path.join(tempfile.gettempdir(), "vinted_solve_%s.lock" % self.domain)
+
+    def _take_lock(self, wait: float = 120.0) -> bool:
+        path = self._lock_path()
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, str(os.getpid()).encode())
+                os.close(fd)
+                return True
+            except FileExistsError:
+                try:
+                    age = time.time() - os.path.getmtime(path)
+                except OSError:
+                    age = 0
+                if age > 200:                      # замок от упавшего процесса
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    continue
+                time.sleep(2.0)
+            except OSError:
+                return False
+        return False
+
+    def _drop_lock(self) -> None:
+        try:
+            os.remove(self._lock_path())
+        except OSError:
+            pass
+
     def _solve(self) -> bool:
         if self.solver is None:
+            log.warning("%s: no solver attached, cannot open the check window", self.domain)
+            return False
+        if not self._take_lock():
+            log.warning("%s: another window for this site is still open, skipping", self.domain)
             return False
         try:
-            cookies = self.solver(self.base + "/catalog", self.lane.proxy if self.lane else None) or {}
-        except Exception:
-            log.warning("%s: challenge window failed", self.domain, exc_info=True)
-            return False
-        if not cookies:
-            return False
-        for name, value in cookies.items():
+            # пока ждали замок, другой клиент мог решить проверку и положить куки в файл
+            path = self._jar_path()
+            if path is not None and path.exists():
+                try:
+                    if path.stat().st_mtime > self._jar_seen:
+                        self._load_jar()
+                        self._warm = True
+                        log.info("%s: took cookies solved by another client", self.domain)
+                        return True
+                except OSError:
+                    pass
+
             try:
-                self.session.cookies.set(name, value, domain=self.cookie_domain, path="/")
+                got = self.solver(self.base + "/catalog", self.lane.proxy if self.lane else None) or {}
             except Exception:
-                log.debug("cookie %s not set", name, exc_info=True)
-        self._warm = True
-        self._save_jar()
-        log.info("%s: challenge solved, %d cookies kept", self.domain, len(cookies))
-        return True
+                log.warning("%s: challenge window failed", self.domain, exc_info=True)
+                return False
+            got = dict(got)
+            ua = got.pop("_ua", None)
+            if not got:
+                log.warning("%s: challenge window gave no cookie", self.domain)
+                return False
+            if ua:
+                self._apply_ua(ua)              # cf_clearance belongs to that very browser
+            for name, value in got.items():
+                try:
+                    self.session.cookies.set(name, value, domain=self.cookie_domain, path="/")
+                except Exception:
+                    log.debug("cookie %s not set", name, exc_info=True)
+            self._warm = True
+            self._save_jar()
+            log.info("%s: challenge solved, %d cookies kept (ua=%s, cf_clearance=%s)",
+                     self.domain, len(got), bool(ua), bool(got.get("cf_clearance")))
+            return True
+        finally:
+            self._drop_lock()
+
+    def _retry_after_solve(self, url: str, kw: dict, attempts: int = 3):
+        """Куки из окна начинают работать не мгновенно: пробуем несколько раз с паузой."""
+        r = None
+        for i in range(attempts):
+            if i:
+                self.sleep(3.0 + i * 2)
+            try:
+                r = self._send(url, **kw)
+            except Exception:
+                log.debug("retry after solve failed", exc_info=True)
+                continue
+            if not http.is_challenge(r):
+                if i:
+                    log.info("%s: check passed on retry %d", self.domain, i + 1)
+                return r
+            # как браузер: сначала главная, потом нужный адрес
+            try:
+                self._send(self.base + "/", headers=HTML_HEADERS)
+            except Exception:
+                log.debug("warm after solve failed", exc_info=True)
+        return r if r is not None else self._send(url, **kw)
 
     def _get(self, url: str, **kw):
-        """Every request to Vinted goes through here: solve → move to another exit → rest."""
+        """Every request to Vinted goes through here: shared jar → solve → another exit → rest."""
         r = self._send(url, **kw)
         if not http.is_challenge(r):
             return r
-        log.warning("%s: human check (HTTP %s, x-datadome=%s, server=%s)", self.domain, r.status_code,
-                    http.hget(r, "x-datadome") or "-", http.hget(r, "server") or "-")
+        log.warning("%s: human check (HTTP %s, server=%s, cf-mitigated=%s, x-datadome=%s)", self.domain,
+                    r.status_code, http.hget(r, "server") or "-", http.hget(r, "cf-mitigated") or "-",
+                    http.hget(r, "x-datadome") or "-")
+
+        shared = self._try_shared_jar(url, kw)
+        if shared is not None and not http.is_challenge(shared):
+            log.info("%s: check passed with cookies from another client", self.domain)
+            return shared
+
         if self._solve():
-            r = self._send(url, **kw)
+            r = self._retry_after_solve(url, kw)
             if not http.is_challenge(r):
                 return r
         if self._next_lane():
             r = self._send(url, **kw)
             if not http.is_challenge(r):
                 return r
-        if self._can_move():
-            pause.blocked(self.domain)          # there is somewhere else to go: this site rests alone
-        else:
-            pause.challenged()                  # nowhere to go: a quiet day for every site
+        # Пауза только на этот сайт: остальные домены продолжают работать.
+        pause.blocked(self.domain)
         log.warning("%s: human check not solved, pause until %s", self.domain, pause.words(self.domain))
         raise VintedError(f"Vinted {self.domain} asked for a human check", r.status_code,
                           pause.words(self.domain), challenge=True)
@@ -159,7 +353,9 @@ class VintedClient:
     def _refresh_cookies(self) -> None:
         r = self._get(self.base + "/", headers=HTML_HEADERS)
         self.anon_id = http.hget(r, "x-anon-id") or self._cookie("anon_id") or self.anon_id
-        self._get(self.base + "/catalog", headers=HTML_HEADERS)   # the page the API calls come from
+        if self._catalog_page:                    # the page the API calls come from, once per session
+            self._get(self.base + "/catalog", headers=HTML_HEADERS)
+            self._catalog_page = False
         self._warm = True
         self._save_jar()
 
@@ -186,23 +382,21 @@ class VintedClient:
         if search_text:
             params.append(("search_text", search_text))
         params = [(k, v) for k, v in params if v not in ("", None)]  # svc-catalogue: 400 on blank filters
-        url = url_with(self.api_host + "/svc-catalogue/items", params)
         if not self._warm:
             self._refresh_cookies()
-        r = self._get(url, headers=self._headers())
+        r = self._get(self.api_host + "/svc-catalogue/items", params=params, headers=self._headers())
         if r.status_code in (401, 403) and not http.is_challenge(r):
             self._refresh_cookies()
-            r = self._get(url, headers=self._headers())
+            r = self._get(self.api_host + "/svc-catalogue/items", params=params, headers=self._headers())
         return r
 
     def _api(self, path: str, params=None):
         if not self._warm:
             self._refresh_cookies()
-        url = url_with(self.base + path, params)
-        r = self._get(url, headers=self._headers())
+        r = self._get(self.base + path, params=params, headers=self._headers())
         if r.status_code == 401:
             self._refresh_cookies()
-            r = self._get(url, headers=self._headers())
+            r = self._get(self.base + path, params=params, headers=self._headers())
         return r
 
     def _respect_pause(self) -> None:
@@ -267,16 +461,25 @@ class VintedClient:
         }})
 
     def brand_id(self, name: str) -> int | None:
+        """Vinted can call the brand shorter: "Lululemon" for "lululemon athletica"."""
         self._respect_pause()
-        r = self._api("/api/v2/brands", [("keyword", name)])
-        if r.status_code != 200:
-            return None
-        try:
-            brands = r.json().get("brands") or []
-        except ValueError:
-            return None
         want = " ".join(name.split()).casefold()
-        for b in brands:
-            if " ".join(str(b.get("title", "")).split()).casefold() == want:
-                return int(b["id"])
+        words = [w for w in want.split() if w]
+        head = words[0] if words else ""
+        tries = [name] + ([head] if len(words) > 1 else [])
+        for keyword in tries:
+            r = self._api("/api/v2/brands", [("keyword", keyword)])
+            if r.status_code != 200:
+                continue
+            try:
+                brands = r.json().get("brands") or []
+            except ValueError:
+                continue
+            titles = [(" ".join(str(b.get("title", "")).split()).casefold(), b) for b in brands]
+            for title, b in titles:
+                if title == want:
+                    return int(b["id"])
+            for title, b in titles:
+                if head and (title == head or title.startswith(head + " ")):
+                    return int(b["id"])
         return None

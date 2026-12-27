@@ -26,6 +26,7 @@ from .autostart import set_autostart
 from .brand_catalog import GROUPS, catalog_brands
 from .cache import cache_size, clear_cache, human_size
 from .stats import StatsCollector, StatsStore, columns
+from .http import make_session
 from .vinted_client import VintedClient
 from .brands import all_brands, canonical, norm, suggest
 from .categories import PRESETS
@@ -1572,7 +1573,7 @@ class App(ctk.CTk):
     def _stats_client(self, domain: str):
         key = (threading.get_ident(), domain)
         if key not in self._stats_clients:
-            self._stats_clients[key] = VintedClient(domain, self.http())
+            self._stats_clients[key] = VintedClient(domain, make_session(), jar=self.data / "cookies")
         return self._stats_clients[key]
 
     def set_stats_auto(self, on: bool) -> None:

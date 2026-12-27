@@ -281,6 +281,19 @@ def _write_card(deps: Deps, l: Listing, photos: list, now: float, style: str = "
     return None  # Gemini hiccup: try this item again on the next check
 
 
+def _brand_name(brand: str | None, wanted: list[str]) -> str:
+    """The name from settings wins: Vinted may print the brand shorter (Lululemon vs lululemon athletica)."""
+    name = " ".join((brand or "").split())
+    if not name:
+        return brand or ""
+    k = name.casefold()
+    for w in wanted:
+        wk = " ".join(w.split()).casefold()
+        if wk and (wk == k or wk.startswith(k + " ") or k.startswith(wk + " ")):
+            return " ".join(w.split())
+    return name
+
+
 def _process(cfg: Config, deps: Deps, client, l: Listing, now: float, include_words: list[str]) -> bool:
     l = client.details(l)
     if _too_old(cfg, l, now):
@@ -331,7 +344,8 @@ def _process(cfg: Config, deps: Deps, client, l: Listing, now: float, include_wo
     for fp in fps:
         deps.store.add_fingerprint(fp, l.id)
     try:
-        deps.telegram.post(l.brand, card, photos)
+        brand_topic = _brand_name(l.brand, cfg.brands)
+        deps.telegram.post(brand_topic, card, photos)
     except PartialPost as exc:
         _warn_once(deps, f"partial:{l.id}", f"Фото отправлены, а текст карточки нет ({exc}). Текст: {folder / 'listing.txt'}")
         _notify(deps, l, card, folder)
@@ -345,8 +359,18 @@ def _process(cfg: Config, deps: Deps, client, l: Listing, now: float, include_wo
                                             f"повторно не отправляю, чтобы не было дубля: {l.url} ({exc})")
         return False
     _notify(deps, l, card, folder)
-    log.info("posted %s → %s", l.url, l.brand)
+    log.info("posted %s → %s", l.url, brand_topic)
     return True
+
+
+def _brand_wanted(brand: str | None, wanted: set[str]) -> bool:
+    """Vinted may print the brand shorter than the user wrote: Lululemon vs lululemon athletica."""
+    k = brand_key(brand or "")
+    if not k:
+        return False
+    if k in wanted:
+        return True
+    return any(w and (w.startswith(k) or k.startswith(w)) for w in wanted)
 
 
 def run_once(cfg: Config, deps: Deps, now: float) -> int:
@@ -408,7 +432,7 @@ def run_once(cfg: Config, deps: Deps, now: float) -> int:
             if _too_old(cfg, l, now):
                 count(domain, "old")
                 continue
-            if wanted and brand_key(l.brand) not in wanted:
+            if wanted and not _brand_wanted(l.brand, wanted):
                 count(domain, "brand")
                 continue
             if not _passes_category(cfg, l, []):
@@ -449,6 +473,7 @@ def run_once(cfg: Config, deps: Deps, now: float) -> int:
                        "Если на этом сайте должны быть подходящие вещи — пришлите скриншот разработчику.")
         if n + 1 < len(cfg.domains) and not deps.should_stop():
             deps.sleep(deps.rng.uniform(*SITE_GAP))       # a pause between sites, not a metronome
+    log.info("round %s: %s", cfg.group, report_line(deps.report))
     live(len(cfg.domains), None)
     _warn_silent_sites(cfg, deps, now)
     _report_if_quiet(cfg, deps, posted, now)

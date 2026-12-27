@@ -41,14 +41,16 @@ def remember_in(path: Path) -> None:
         _file = Path(path)
         try:
             data = json.loads(_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError, AttributeError):
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):          # a broken or foreign file must not stop the program
             return
         now = clock()
         try:
             _all_until = min(float(data.get("until", 0.0)), now + CHALLENGE)
         except (TypeError, ValueError):
             _all_until = 0.0
-        blocked = data.get("blocked") or {}
+        blocked = data.get("blocked")
         if isinstance(blocked, dict):
             for domain, until in blocked.items():
                 try:
